@@ -6,7 +6,7 @@ from database.conexao import conectar, db
 from datetime import date, datetime, timedelta
 from dateutil.relativedelta import relativedelta
 from zoneinfo import ZoneInfo
-
+from peewee import DatabaseError
 
 class CadastroContrato:
     MAX_PARCELAS = 600
@@ -26,9 +26,11 @@ class CadastroContrato:
         (CANCELADO, "Cancelado"),
     )
 
+
     @staticmethod
     def tela(cd_cliente=None, cd_contrato=None, cd_status=None):
         with conectar():
+
             registros = db.execute_sql("""
                 SELECT cd_contrato, nm_pessoa, nm_status
                 FROM public.fn_listar_contratos(%s)
@@ -37,19 +39,24 @@ class CadastroContrato:
 
             contrato = {}
             parcelas = []
+
             if cd_contrato is not None:
                 cursor = db.execute_sql("""
                     SELECT c.*, p.nm_pessoa, s.nm_status,
-                           lower(c.vigencia) AS dt_inicio, upper(c.vigencia) - 1 AS dt_fim
+                           lower(c.vigencia) AS dt_inicio,
+                           upper(c.vigencia) - 1 AS dt_fim
                     FROM public.tb_contrato c
                     JOIN public.tb_cliente cl USING (cd_cliente)
                     JOIN public.tb_pessoa p USING (cd_pessoa)
                     JOIN public.tb_contrato_status s ON s.cd_status = c.cd_status
                     WHERE c.cd_contrato = %s
                 """, (cd_contrato,))
+
                 linha = cursor.fetchone()
+
                 if linha is None:
                     return None
+
                 contrato = dict(zip((coluna[0] for coluna in cursor.description), linha))
                 cd_cliente = contrato["cd_cliente"]
                 parcelas = CadastroContrato._parcelas(cd_contrato)
@@ -73,26 +80,79 @@ class CadastroContrato:
                 SELECT l.cd_loja, l.nm_loja, v.cd_contrato IS NOT NULL
                 FROM public.tb_loja l
                 LEFT JOIN public.tb_contrato_loja v
-                  ON v.cd_loja = l.cd_loja AND v.cd_contrato = %s
+                    ON v.cd_loja = l.cd_loja AND v.cd_contrato = %s
                 WHERE l.cd_cliente = %s AND (l.fl_ativo OR v.cd_contrato IS NOT NULL)
                 ORDER BY l.nm_loja
             """, (cd_contrato, cd_cliente)).fetchall()
 
-        return dict(registros=registros, contrato=contrato, clientes=clientes,
-                    cd_cliente=cd_cliente, planos=planos, lojas=lojas, parcelas=parcelas,
-                    max_parcelas=CadastroContrato.MAX_PARCELAS,
-                    pode_renovar=CadastroContrato._vigencia_encerrada(contrato.get("dt_fim")))
+        return dict(
+            registros=registros,
+            contrato=contrato,
+            clientes=clientes,
+            cd_cliente=cd_cliente,
+            planos=planos,
+            lojas=lojas,
+            parcelas=parcelas,
+            max_parcelas=CadastroContrato.MAX_PARCELAS,
+            pode_renovar=(
+                contrato.get("cd_status") == CadastroContrato.LIQUIDADO
+                and CadastroContrato._vigencia_encerrada(contrato.get("dt_fim"))
+            )
+        )
+
+
+    @staticmethod
+    def _validar_contratacao(cd_cliente, lojas, inicio, fim, cd_contrato=None):
+        try:
+            db.execute_sql("""SELECT public.fn_contrato_validar(%s, %s::bigint[], %s, %s, %s) """, (cd_cliente, lojas, inicio, fim, cd_contrato)).fetchone()
+
+        except DatabaseError as erro:
+            original = getattr(erro, "orig", None) or erro.__cause__
+
+            if original is None and erro.args:
+                original = erro.args[0]
+
+            sqlstate = (
+                getattr(original, "pgcode", None)
+                or getattr(original, "sqlstate", None)
+            )
+
+            if sqlstate == "P0001":
+                diag = getattr(original, "diag", None)
+                mensagem = getattr(diag, "message_primary", None)
+                raise ValueError(mensagem or str(original)) from erro
+
+            raise
+
+
+    @staticmethod
+    def _bloquear_cliente_contrato(cd_contrato):
+        linha = db.execute_sql("""
+            SELECT cl.cd_cliente
+            FROM public.tb_cliente cl
+            JOIN public.tb_contrato c ON c.cd_cliente = cl.cd_cliente
+            WHERE c.cd_contrato = %s
+            FOR UPDATE OF cl
+        """, (cd_contrato,)).fetchone()
+
+        if linha is None:
+            raise ValueError("Contrato não encontrado.")
+
+        return linha[0]
+
 
     @staticmethod
     def _vigencia_encerrada(fim, hoje=None):
         hoje = hoje or datetime.now(ZoneInfo("America/Sao_Paulo")).date()
         return fim is not None and fim < hoje
 
+
     @classmethod
-    def renovar(cls, cd_contrato):
+    def renovar(cls, cd_contrato, informar_criacao=False):
         with conectar(), db.atomic():
+            cd_cliente = cls._bloquear_cliente_contrato(cd_contrato)
             origem = db.execute_sql("""
-                SELECT lower(vigencia), upper(vigencia) - 1
+                SELECT lower(vigencia), upper(vigencia) - 1, cd_status
                 FROM public.tb_contrato WHERE cd_contrato = %s FOR UPDATE
             """, (cd_contrato,)).fetchone()
 
@@ -100,7 +160,9 @@ class CadastroContrato:
                 raise ValueError("Contrato de origem não encontrado.")
 
             hoje = datetime.now(ZoneInfo("America/Sao_Paulo")).date()
-            inicio_anterior, fim_anterior = origem
+            inicio_anterior, fim_anterior, status = origem
+            if status != cls.LIQUIDADO:
+                raise ValueError("Somente contratos liquidados podem ser renovados.")
             if not cls._vigencia_encerrada(fim_anterior, hoje):
                 raise ValueError("A renovação só está disponível após o último dia da vigência.")
 
@@ -109,9 +171,15 @@ class CadastroContrato:
                 WHERE cd_contrato_origem = %s AND cd_status <> %s
             """, (cd_contrato, cls.CANCELADO)).fetchone()
             if renovacao is not None:
-                return renovacao[0]
+                return (renovacao[0], False) if informar_criacao else renovacao[0]
+
+            lojas = [linha[0] for linha in db.execute_sql("""
+                SELECT cd_loja FROM public.tb_contrato_loja
+                WHERE cd_contrato = %s ORDER BY cd_loja
+            """, (cd_contrato,)).fetchall()]
 
             fim_exclusivo = hoje + (fim_anterior - inicio_anterior) + timedelta(days=1)
+            cls._validar_contratacao(cd_cliente, lojas, hoje, fim_exclusivo - timedelta(days=1))
             novo = db.execute_sql("""
                 INSERT INTO public.tb_contrato (
                     cd_cliente, cd_status, cd_plano, nm_plano, ds_plano, vigencia,
@@ -130,7 +198,9 @@ class CadastroContrato:
                 SELECT %s, cd_loja, cd_cliente
                 FROM public.tb_contrato_loja WHERE cd_contrato = %s
             """, (novo, cd_contrato))
-            return novo
+            return (novo, True) if informar_criacao else novo
+
+
 
     @staticmethod
     def _parcelas(cd_contrato):
@@ -185,6 +255,7 @@ class CadastroContrato:
                 AS parcela(nr_parcela, dt_vencimento, vl_parcela)
         """, (cd_contrato, numeros, vencimentos, valores))
 
+
     @classmethod
     def salvar(cls, cd_cliente, formulario, cd_contrato=None, confirmar=False):
         try:
@@ -203,6 +274,7 @@ class CadastroContrato:
 
         for campo in cls.CAMPOS_VALOR:
             bruto_obrigatorio = campo == "vl_bruto"
+
             try:
                 valor = Decimal(formulario.get(campo, "").strip() or ("" if bruto_obrigatorio else "0"))
             except InvalidOperation as erro:
@@ -210,6 +282,7 @@ class CadastroContrato:
 
             if not valor.is_finite() or not 0 <= valor <= limite or valor != valor.quantize(Decimal(".01")):
                 raise ValueError("Use valores não negativos com até duas casas decimais.")
+
             valores.append(valor)
 
         bruto, desconto_lojas, desconto_manual, acrescimo = valores
@@ -220,13 +293,15 @@ class CadastroContrato:
             raise ValueError("Confira o total e o limite de 500 caracteres da descrição.")
 
         with conectar(), db.atomic():
+
             atual = None
 
             if cd_contrato is None:
                 cliente = db.execute_sql("""
                     SELECT cl.cd_status FROM public.tb_cliente cl
                     JOIN public.tb_pessoa p USING (cd_pessoa)
-                    WHERE cl.cd_cliente = %s AND cl.cd_status IN (1, 2, 3) AND p.fl_ativo
+                    WHERE cl.cd_cliente = %s
+                    AND cl.cd_status IN (1, 2, 3) AND p.fl_ativo
                     FOR UPDATE OF cl
                 """, (cd_cliente,)).fetchone()
 
@@ -234,6 +309,8 @@ class CadastroContrato:
                     raise ValueError("Selecione um cliente habilitado.")
 
             else:
+                cls._bloquear_cliente_contrato(cd_contrato)
+
                 atual = db.execute_sql("""
                     SELECT cd_cliente, cd_plano, nm_plano, ds_plano
                     FROM public.tb_contrato
@@ -257,36 +334,41 @@ class CadastroContrato:
             if plano is None:
                 raise ValueError("Selecione um plano ativo.")
 
-            if lojas:
-                validas = db.execute_sql("""
-                    SELECT l.cd_loja FROM public.tb_loja l
-                    WHERE l.cd_cliente = %s AND l.cd_loja = ANY(%s::bigint[])
-                      AND (l.fl_ativo OR EXISTS (
-                          SELECT 1 FROM public.tb_contrato_loja v
-                          WHERE v.cd_contrato = %s AND v.cd_loja = l.cd_loja
-                      ))
-                    FOR SHARE OF l
-                """, (cd_cliente, lojas, cd_contrato)).fetchall()
+            # JUV-031 - Validacao anti-duplicidade
+            cls._validar_contratacao(cd_cliente, lojas, inicio, fim, cd_contrato)
 
-                if {linha[0] for linha in validas} != set(lojas):
-                    raise ValueError("Confira as lojas vinculadas ao cliente.")
+            validas = db.execute_sql("""
+                SELECT l.cd_loja FROM public.tb_loja l
+                WHERE l.cd_cliente = %s AND l.cd_loja = ANY(%s::bigint[])
+                AND (l.fl_ativo OR EXISTS (
+                    SELECT 1 FROM public.tb_contrato_loja v
+                    WHERE v.cd_contrato = %s AND v.cd_loja = l.cd_loja
+                ))
+            """, (cd_cliente, lojas, cd_contrato)).fetchall()
+
+            if {linha[0] for linha in validas} != set(lojas):
+                raise ValueError("Confira as lojas vinculadas ao cliente.")
 
             parametros = (cd_plano, *plano, inicio, fim, *valores, total, descricao or None)
 
             if cd_contrato is None:
+
                 if confirmar:
                     db.execute_sql("""
                         UPDATE public.tb_cliente
                         SET cd_status = 2, dt_atualizacao = CURRENT_TIMESTAMP
                         WHERE cd_cliente = %s
                     """, (cd_cliente,))
+
                 cd_contrato = db.execute_sql("""
                     INSERT INTO public.tb_contrato (
                         cd_cliente, cd_status, cd_plano, nm_plano, ds_plano, vigencia,
                         vl_bruto, vl_desconto_lojas, vl_desconto_manual, vl_acrescimo,
                         vl_contrato, ds_contrato
-                    ) VALUES (%s, %s, %s, %s, %s, daterange(%s::date, %s::date + 1, '[)'),
-                              %s, %s, %s, %s, %s, %s)
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, daterange(%s::date, %s::date + 1, '[)'),
+                        %s, %s, %s, %s, %s, %s
+                    )
                     RETURNING cd_contrato
                 """, (cd_cliente, cls.SEM_ASSINATURA, *parametros)).fetchone()[0]
 
@@ -301,23 +383,24 @@ class CadastroContrato:
                     WHERE cd_contrato = %s
                 """, (*parametros, cd_contrato))
 
-                db.execute_sql(
-                    "DELETE FROM public.tb_contrato_loja WHERE cd_contrato = %s",
-                    (cd_contrato,)
-                )
-
-            if lojas:
                 db.execute_sql("""
-                    INSERT INTO public.tb_contrato_loja (cd_contrato, cd_loja, cd_cliente)
-                    SELECT %s, loja, %s FROM unnest(%s::bigint[]) AS lista(loja)
-                """, (cd_contrato, cd_cliente, lojas))
+                    DELETE FROM public.tb_contrato_loja WHERE cd_contrato = %s
+                """, (cd_contrato,))
+
+            db.execute_sql("""
+                INSERT INTO public.tb_contrato_loja (cd_contrato, cd_loja, cd_cliente)
+                SELECT %s, loja, %s FROM unnest(%s::bigint[]) AS lista(loja)
+            """, (cd_contrato, cd_cliente, lojas))
 
             cls._salvar_parcelas(
-                cd_contrato, total, formulario.get("qt_parcelas", "").strip(),
-                formulario.get("dt_primeiro_vencimento", "").strip(),
+                cd_contrato, total,
+                formulario.get("qt_parcelas", "").strip(),
+                formulario.get("dt_primeiro_vencimento", "").strip()
             )
 
         return cd_contrato
+
+
 
     @classmethod
     def cancelar(cls, cd_contrato, motivo):
@@ -338,24 +421,46 @@ class CadastroContrato:
             if linha is None:
                 raise ValueError("Este contrato não pode ser cancelado.")
 
+
     @classmethod
     def confirmar_assinatura(cls, cd_contrato):
         with conectar(), db.atomic():
+
+            cd_cliente = cls._bloquear_cliente_contrato(cd_contrato)
+
             linha = db.execute_sql("""
-                UPDATE public.tb_contrato
-                SET cd_status = %s, dt_atualizacao = CURRENT_TIMESTAMP
+                SELECT vl_contrato, lower(vigencia), upper(vigencia) - 1
+                FROM public.tb_contrato
                 WHERE cd_contrato = %s AND cd_status = %s
-                  AND vigencia @> (CURRENT_TIMESTAMP AT TIME ZONE 'America/Sao_Paulo')::date
-                RETURNING vl_contrato
-            """, (cls.VIGENTE, cd_contrato, cls.SEM_ASSINATURA)).fetchone()
+                AND vigencia @> (CURRENT_TIMESTAMP AT TIME ZONE 'America/Sao_Paulo')::date
+                FOR UPDATE
+            """, (cd_contrato, cls.SEM_ASSINATURA)).fetchone()
 
             if linha is None:
                 raise ValueError("O contrato precisa aguardar assinatura e estar dentro da vigência.")
 
-            total = linha[0]
+            total, inicio, fim = linha
+
+            lojas = [
+                registro[0] for registro in db.execute_sql("""
+                    SELECT cd_loja FROM public.tb_contrato_loja
+                    WHERE cd_contrato = %s ORDER BY cd_loja
+                """, (cd_contrato,)).fetchall()
+            ]
+
+            # JUV-031 - Validacao anti-duplicidade
+            cls._validar_contratacao(cd_cliente, lojas, inicio, fim, cd_contrato)
+
             parcelas = cls._parcelas(cd_contrato)
-            if sum(valor - desconto for _, _, valor, desconto, _ in parcelas) != total:
+
+            if not parcelas or sum(valor - desconto for _, _, valor, desconto, _ in parcelas) != total:
                 raise ValueError("Cadastre as parcelas com a soma igual ao valor do contrato antes de confirmar a assinatura.")
+
+            db.execute_sql("""
+                UPDATE public.tb_contrato
+                SET cd_status = %s, dt_atualizacao = CURRENT_TIMESTAMP
+                WHERE cd_contrato = %s
+            """, (cls.VIGENTE, cd_contrato))
 
     @staticmethod
     def dados_pdf(cd_contrato):

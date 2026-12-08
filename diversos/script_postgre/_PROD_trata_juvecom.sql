@@ -14,6 +14,18 @@ GRANT SELECT ON TABLE
     public.vw_cobranca_inadimplentes
 TO app_juvecom;
 
+SELECT DISTINCT view_schema, view_name
+FROM information_schema.view_table_usage
+WHERE table_schema = 'public'
+AND table_name = 'vw_cliente_contrato';
+
+
+SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS argumentos
+FROM pg_proc p
+JOIN pg_namespace n ON p.pronamespace = n.oid
+WHERE n.nspname = 'public'
+AND p.prokind = 'f'
+AND p.prosrc ILIKE '%vw_cliente_contrato%';
 
 GRANT USAGE ON SCHEMA public TO app_juvecom;
 
@@ -60,7 +72,7 @@ select * from vw_cobranca_inadimplentes;
 -- ========================================================================================================================================================= *
 
 -- Relatório Contrato Status --------------------------------------------------------------------
-select a.cd_contrato, a.cd_status_contrato, a.nm_pessoa, b.nm_status, count(*), sum(vl_contrato)
+select a.cd_contrato, a.cd_status_contrato, a.nm_pessoa, b.nm_status, count(*) as qtd, sum(vl_contrato) as vl_contrato
 from vw_cliente_contrato a inner join tb_contrato_status b
 on a.cd_status_contrato = b.cd_status
 group by a.cd_contrato, a.cd_status_contrato, b.nm_status, a.nm_pessoa
@@ -69,10 +81,8 @@ order by b.nm_status, a.nm_pessoa, a.cd_status_contrato;
 select * from vw_cliente_contrato
 where cd_contrato in (39, 2)
 
-select * from vw_cliente_contrato
-where cpf_cnpj = '66442594000107'
 
-select * from tb_pessoa tp 
+select * from vw_cliente_contrato
 where cpf_cnpj = '66442594000107'
 
 select * from tb_contrato
@@ -106,7 +116,7 @@ from tb_parcelas a inner join vw_cliente_contrato b
 on a.cd_contrato = b.cd_contrato
 WHERE dt_pagamento IS NULL
 AND CURRENT_DATE - a.dt_vencimento > 1
-AND b.cd_status_contrato  in(2,3)
+AND b.cd_status_contrato  in(2,3);
 
 
 
@@ -158,10 +168,135 @@ cross join
 cross join
 (select max(dt_atualizacao) as tb_parcelas from tb_parcelas) e;
 
+select * from tb_cliente_link;
 
-SELECT COUNT(*) AS parcelas_inadimplentes, COALESCE(SUM(vl_total_atualizado), 0) AS valor_inadimplencia FROM public.vw_cobranca_inadimplentes
+select * from tb_parcelas
+
+select * from tb_cliente
+where cd_cliente in (55,51,50,49)
+
+select cd_cliente, count(*) from tb_contrato
+group by cd_cliente
+having count(*) > 1
 
 
+Indicador				Resultado	Avaliação
+Clientes aprovados		21			Revisar transição de status
+Clientes confirmados	0			Possível inconsistência cadastral
+Contratos vigentes		21			Coerente com o total da base
+Contratos inadimplentes	0			Revisar regra de inadimplência
+Parcelas vencidas		27			Conferir baixas financeiras
+Contratos vencidos		21			Forte indício de erro no indicador
+
+-- Contagem -----------------------------------------------------------------
+select * from tb_cliente a inner join tb_contrato b
+on a.cd_cliente = b.cd_cliente;
+
+select * from tb_contrato a left join tb_cliente b
+on a.cd_cliente = b.cd_cliente
+where b.cd_cliente is null;
+
+select * from tb_cliente a inner join tb_contrato b
+on a.cd_cliente = b.cd_cliente
+inner join tb_parcelas c
+on b.cd_contrato = c.cd_contrato;
+
+select * from tb_pessoa a inner join tb_cliente b
+on a.cd_pessoa = b.cd_pessoa
+left join tb_contrato c
+on b.cd_cliente = c.cd_cliente
+where c.cd_cliente is null;
+
+
+select * from tb_parcelas a inner join tb_contrato b
+on a.cd_contrato = b.cd_contrato
+where dt_vencimento < now()
+ 
+select * from tb_contrato
+where cd_contrato = 72;
+
+
+-- Contratos/Parcelas Vencidas ------------------------------------------------------------------------------------------------------------------------
+SELECT sum(qtd) AS qtd_parcelas, SUM(vl_parcela) AS vl_parcela, COUNT(*) AS qtd_contratos, SUM(vl_contrato) AS vl_contrato, sum(vl_bruto) AS vl_bruto  from
+(SELECT a.cd_contrato, SUM(a.vl_parcela) AS vl_parcela, max(b.vl_bruto) AS vl_bruto, MAX(b.vl_contrato) AS vl_contrato, count(distinct cd_parcela) as qtd
+FROM tb_parcelas a INNER JOIN tb_contrato b
+ON a.cd_contrato = b.cd_contrato
+WHERE a.dt_vencimento < now()::date
+AND a.dt_pagamento IS NULL
+AND b.cd_status IN (2, 3)
+GROUP BY a.cd_contrato) a;
+
+-- Contratos/Parcelas A vencer 30 dias ------------------------------------------------------------------------------------------------------------------------
+SELECT sum(qtd) AS qtd_parcelas, SUM(vl_parcela) AS vl_parcela, COUNT(*) AS qtd_contratos, SUM(vl_contrato) AS vl_contrato, sum(vl_bruto) AS vl_bruto  from
+(SELECT a.cd_contrato, SUM(a.vl_parcela) AS vl_parcela, max(b.vl_bruto) AS vl_bruto, MAX(b.vl_contrato) AS vl_contrato, count(distinct cd_parcela) as qtd
+FROM tb_parcelas a INNER JOIN tb_contrato b
+ON a.cd_contrato = b.cd_contrato
+WHERE a.dt_vencimento > now()::date and a.dt_vencimento < now()::date+30
+AND a.dt_pagamento IS null	
+AND b.cd_status IN (2, 3)
+GROUP BY a.cd_contrato) a;
+
+select * from tb_parcelas a WHERE a.dt_vencimento < now()::date and a.dt_pagamento IS null
+union all
+SELECT * FROM tb_parcelas WHERE dt_vencimento > CURRENT_DATE and dt_vencimento < CURRENT_DATE + 30 and dt_pagamento IS null;
+
+select sum(vl_bruto), sum(vl_contrato) from tb_contrato;
+--57600.00	57060.00
+
+SELECT sum(vl_parcela) FROM tb_parcelas
+
+SELECT 
+       case when dt_vencimento < now()::date and dt_pagamento IS null then sum(vl_parcela) 
+            when dt_vencimento > CURRENT_DATE and dt_vencimento < CURRENT_DATE + 30 and dt_pagamento IS null then sum(vl_parcela) end as bb,
+       count(*) as qtd FROM tb_parcelas
+group by dt_vencimento, dt_pagamento
+
+-- Duplicidades -------------------------------------------------------------
+select * from tb_contrato
+where cd_cliente in (select cd_cliente from (select cd_cliente, count(*) from tb_contrato
+group by cd_cliente
+having count(*) > 1) a);
+
+select * from vw_cliente_contrato
+where cd_cliente = 17
+
+-- Duplicidades -------------------------------------------------------------
+select * from vw_cliente_contrato a inner join tb_loja b
+on a.cd_cliente = b.cd_cliente
+where b.cd_cliente in (select cd_cliente from (select cd_cliente, count(*) from tb_contrato
+group by cd_cliente
+having count(*) > 1) a);
+
+-- Exclusão Registros ===================================================================================
+BEGIN;
+DELETE FROM tb_contrato_documento WHERE cd_contrato = 73;
+DELETE FROM tb_contrato_loja WHERE cd_contrato = 73;
+DELETE FROM tb_parcelas WHERE cd_contrato = 73;
+DELETE FROM tb_contrato WHERE cd_contrato = 73;
+DELETE FROM tb_loja WHERE cd_cliente = 17; --AND cd_loja = 49;
+DELETE FROM tb_cliente WHERE cd_cliente = 17;
+DELETE FROM tb_pessoa WHERE cd_pessoa = 9;
+
+SELECT * FROM tb_contrato_documento WHERE cd_contrato = 73;
+SELECT * FROM tb_contrato_loja WHERE cd_contrato = 73;
+SELECT * FROM tb_parcelas WHERE cd_contrato = 73;
+SELECT * FROM tb_contrato WHERE cd_contrato = 73;
+SELECT * FROM tb_loja WHERE cd_cliente = 17;
+SELECT * FROM tb_cliente WHERE cd_cliente = 73;
+SELECT * FROM tb_pessoa WHERE cd_pessoa = 9;
+
+COMMIT;
+--ROLLBACK;
+-- ======================================================================================================
+
+
+-- Produção diária ----------------------------------------------------------------------------
+
+
+ select * from tb_parcelas
+where cast(dt_atualizacao as date) = '2026-11-24'
+ 
+ 
 select TO_CHAR(dt_vencimento, 'MM-YYYY'), sum(vl_parcela), count(*)
 from vw_cobranca_inadimplentes
 group by TO_CHAR(dt_vencimento, 'MM-YYYY')
@@ -171,49 +306,46 @@ group by TO_CHAR(dt_vencimento, 'MM-YYYY')
 -- Ad-Hoc * Ad-Hoc * Ad-Hoc * Ad-Hoc * Ad-Hoc * Ad-Hoc * Ad-Hoc * Ad-Hoc * Ad-Hoc * Ad-Hoc * Ad-Hoc * Ad-Hoc * Ad-Hoc * Ad-Hoc * Ad-Hoc * Ad-Hoc * Ad-Hoc *  
 -- ====================================================================================================================================================== *
 
-SELECT cd_parcela, cd_contrato, nr_parcela,
-       vl_parcela, pc_desconto, vl_pago,
-       dt_vencimento, dt_pagamento, dt_atualizacao
-FROM tb_parcelas
-WHERE cd_parcela = 1;
+SELECT confrelid::regclass AS tabela_origem,
+       conrelid::regclass AS tabela_dependente,
+       conname AS constraint,
+       pg_get_constraintdef(oid) AS definicao
+FROM pg_constraint
+WHERE contype = 'f'
+  AND confrelid IN (
+      'tb_pessoa'::regclass,
+      'tb_cliente'::regclass,
+      'tb_loja'::regclass,
+      'tb_contrato'::regclass
+  )
+ORDER BY tabela_origem, tabela_dependente;
 
 
-select * from tb_parcelas;
-
-select distinct dt_pagamento, vl_pago  from tb_parcelas;
-	
-SELECT current_database() AS banco,
-       current_schema() AS schema,
-       current_user AS usuario,
-       inet_server_addr() AS servidor,
-       inet_server_port() AS porta;
+SELECT * FROM tb_parcelas WHERE cd_contrato = 78;
 
 
-SELECT cd_parcela, cd_contrato, nr_parcela,
-       vl_parcela, pc_desconto, vl_pago,
-       dt_vencimento, dt_pagamento, dt_atualizacao
-FROM public.tb_parcelas
-WHERE cd_parcela = 58;
 
 
-SELECT COUNT(*) AS total_parcelas,
-       COUNT(dt_pagamento) AS parcelas_pagas,
-       COUNT(*) FILTER (WHERE dt_pagamento IS NULL) AS pendentes
-FROM public.tb_parcelas;
+-- Contratos sem Loja ---------------------------------------------------------------------------
+select * from tb_cliente a left join tb_loja b
+on a.cd_cliente = b.cd_cliente
+where b.cd_cliente is null
+
+select * from tb_contrato 
+where cd_cliente in
+(select a.cd_cliente from tb_cliente a left join tb_loja b
+on a.cd_cliente = b.cd_cliente
+where b.cd_cliente is null)
 
 
-UPDATE public.tb_parcelas
-SET pc_desconto = %s,
-    vl_pago = %s,
-    dt_pagamento = %s,
-    dt_atualizacao = CURRENT_TIMESTAMP
-WHERE cd_parcela = %s
+SELECT a.cd_cliente, a.nm_pessoa, a.nm_responsavel,
+       a.cd_contrato, a.nm_status_contrato,
+       a.nm_plano_contrato, a.vigencia, a.vl_contrato
+FROM vw_cliente_contrato a
+WHERE NOT EXISTS (
+    SELECT 1 FROM tb_loja b
+    WHERE b.cd_cliente = a.cd_cliente
+)
+ORDER BY a.cd_cliente, a.cd_contrato;
 
-
-SELECT cd_parcela, cd_contrato, nr_parcela,
-       vl_parcela, pc_desconto, vl_pago,
-       dt_vencimento, dt_pagamento, dt_atualizacao
-FROM public.tb_parcelas
-WHERE dt_pagamento IS NOT NULL
-ORDER BY dt_pagamento DESC;
 

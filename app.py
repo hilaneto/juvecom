@@ -1,6 +1,6 @@
 import os
 from dotenv import load_dotenv
-from flask import Flask, abort, redirect, render_template, request, session, url_for, current_app, send_file, jsonify
+from flask import Flask, abort, redirect, render_template, request, session, url_for, current_app, send_file, jsonify, flash
 from peewee import OperationalError
 import secrets
 from datetime import date, datetime, timedelta
@@ -894,15 +894,24 @@ def adm_contrato(cd_cliente=None):
         try:
             if acao == "salvar":
                 formulario = request.form
+                novo = cd_contrato is None
                 cd_contrato = CadastroContrato.salvar(
                     cd_cliente, formulario, cd_contrato=cd_contrato, confirmar=confirmar
                 )
+                flash(f"Contrato nº {cd_contrato} {'cadastrado' if novo else 'atualizado'} com sucesso.", "contrato_sucesso")
             elif acao == "excluir" and cd_contrato is not None:
                 CadastroContrato.cancelar(cd_contrato, request.form.get("motivo", ""))
+                flash(f"Contrato nº {cd_contrato} cancelado com sucesso.", "contrato_sucesso")
             elif acao == "confirmar_assinatura" and cd_contrato is not None:
                 CadastroContrato.confirmar_assinatura(cd_contrato)
+                flash(f"Assinatura do contrato nº {cd_contrato} confirmada com sucesso.", "contrato_sucesso")
             elif acao == "renovar" and cd_contrato is not None:
-                cd_contrato = CadastroContrato.renovar(cd_contrato)
+                origem = cd_contrato
+                cd_contrato, criada = CadastroContrato.renovar(origem, informar_criacao=True)
+                if criada:
+                    flash(f"Contrato nº {origem} renovado com sucesso. Novo contrato nº {cd_contrato}.", "contrato_sucesso")
+                else:
+                    flash(f"O contrato nº {origem} já possui a renovação nº {cd_contrato}.", "contrato_info")
                 status_lista = None
             else:
                 abort(400)
