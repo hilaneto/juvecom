@@ -642,3 +642,168 @@ SELECT 'views', count(*) FROM information_schema.views WHERE table_schema = 'pub
 
 
 
+
+-- JUV-031 | Implantacao PostgreSQL PROD
+-- Executar apos backup e com operacoes contratuais/scheduler suspensos.
+-- Executar integralmente na mesma sessao. COMMIT manual apos conferencia.
+BEGIN;
+SET LOCAL lock_timeout = '10s';
+
+CREATE OR REPLACE VIEW public.vw_cliente_negocio AS
+SELECT c.cd_cliente, p.cd_pessoa, p.nm_pessoa, p.cpf_cnpj, c.nm_responsavel,
+       c.cd_status AS cd_status_cliente, sc.nm_status AS nm_status_cliente,
+       l.cd_loja, l.nm_loja, l.shop_id, l.url_loja, l.fl_ativo AS fl_ativo_loja,
+       ct.cd_contrato, ct.cd_status AS cd_status_contrato, st.nm_status AS nm_status_contrato,
+       ct.cd_plano, ct.nm_plano AS nm_plano_contrato, ct.vigencia, ct.vl_contrato
+FROM public.tb_cliente c
+JOIN public.tb_pessoa p ON p.cd_pessoa = c.cd_pessoa
+LEFT JOIN public.tb_cliente_status sc ON sc.cd_status = c.cd_status
+LEFT JOIN public.tb_loja l ON l.cd_cliente = c.cd_cliente
+LEFT JOIN public.tb_contrato_loja cl ON cl.cd_loja = l.cd_loja AND cl.cd_cliente = c.cd_cliente
+LEFT JOIN public.tb_contrato ct ON ct.cd_contrato = cl.cd_contrato
+LEFT JOIN public.tb_contrato_status st ON st.cd_status = ct.cd_status;
+
+CREATE OR REPLACE FUNCTION public.fn_atualizar_status_contratos()
+RETURNS TABLE(qtd_inadimplentes integer, qtd_regularizados integer, qtd_liquidados integer)
+LANGUAGE plpgsql AS $function$
+BEGIN
+    -- RN-005: Vigente -> Inadimplente
+    UPDATE public.tb_contrato c
+    SET cd_status = 3, dt_atualizacao = CURRENT_TIMESTAMP
+    WHERE c.cd_status = 2
+    AND EXISTS (
+        SELECT 1 FROM public.tb_parcelas p
+        WHERE p.cd_contrato = c.cd_contrato AND p.dt_pagamento IS NULL
+        AND p.dt_vencimento < CURRENT_DATE - 1
+    );
+    GET DIAGNOSTICS qtd_inadimplentes = ROW_COUNT;
+
+    -- RN-008: Vigente ou Inadimplente -> Liquidado
+    UPDATE public.tb_contrato c
+    SET cd_status = 4, dt_atualizacao = CURRENT_TIMESTAMP
+    WHERE c.cd_status IN (2, 3) AND upper(c.vigencia) <= CURRENT_DATE
+    AND EXISTS (SELECT 1 FROM public.tb_parcelas p WHERE p.cd_contrato = c.cd_contrato)
+    AND NOT EXISTS (SELECT 1 FROM public.tb_parcelas p WHERE p.cd_contrato = c.cd_contrato AND p.dt_pagamento IS NULL);
+    GET DIAGNOSTICS qtd_liquidados = ROW_COUNT;
+
+    -- RN-006: Inadimplente -> Vigente
+    UPDATE public.tb_contrato c
+    SET cd_status = 2, dt_atualizacao = CURRENT_TIMESTAMP
+    WHERE c.cd_status = 3 AND c.vigencia @> CURRENT_DATE
+    AND EXISTS (SELECT 1 FROM public.tb_parcelas p WHERE p.cd_contrato = c.cd_contrato)
+    AND NOT EXISTS (
+        SELECT 1 FROM public.tb_parcelas p
+        WHERE p.cd_contrato = c.cd_contrato AND p.dt_pagamento IS NULL
+        AND p.dt_vencimento < CURRENT_DATE - 1
+    );
+    GET DIAGNOSTICS qtd_regularizados = ROW_COUNT;
+    RETURN NEXT;
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.fn_contrato_validar(
+    p_cd_cliente bigint, p_lojas bigint[], p_dt_inicio date,
+    p_dt_fim date, p_cd_contrato bigint DEFAULT NULL::bigint
+)
+RETURNS boolean LANGUAGE plpgsql AS $function$
+DECLARE
+    v_impedimento record;
+    v_vigencia daterange;
+BEGIN
+    IF COALESCE(cardinality(p_lojas), 0) = 0 THEN
+        RAISE EXCEPTION 'Selecione pelo menos uma loja.';
+    END IF;
+    IF p_dt_inicio IS NULL OR p_dt_fim IS NULL OR p_dt_fim < p_dt_inicio THEN
+        RAISE EXCEPTION 'Vigência inválida.';
+    END IF;
+    v_vigencia := daterange(p_dt_inicio, p_dt_fim + 1, '[)');
+
+    -- Bloqueio original homologado na JUV-031
+    PERFORM l.cd_loja FROM public.tb_loja l
+    WHERE l.cd_cliente = p_cd_cliente AND l.cd_loja = ANY(p_lojas)
+    ORDER BY l.cd_loja FOR UPDATE;
+
+    IF EXISTS (
+        SELECT 1 FROM unnest(p_lojas) AS x(cd_loja)
+        WHERE NOT EXISTS (SELECT 1 FROM public.tb_loja l WHERE l.cd_loja = x.cd_loja AND l.cd_cliente = p_cd_cliente)
+    ) THEN
+        RAISE EXCEPTION 'Existem lojas inválidas para este cliente.';
+    END IF;
+
+    -- RN007 e RN002
+    SELECT c.cd_contrato, l.nm_loja, s.nm_status INTO v_impedimento
+    FROM public.tb_contrato c
+    JOIN public.tb_contrato_loja cl USING (cd_contrato)
+    JOIN public.tb_loja l ON l.cd_loja = cl.cd_loja
+    JOIN public.tb_contrato_status s ON s.cd_status = c.cd_status
+    WHERE cl.cd_cliente = p_cd_cliente AND cl.cd_loja = ANY(p_lojas)
+    AND c.cd_contrato IS DISTINCT FROM p_cd_contrato AND c.cd_status NOT IN (4, 5)
+    ORDER BY c.cd_contrato LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'Loja % possui contrato impeditivo nº % (%).',
+            v_impedimento.nm_loja, v_impedimento.cd_contrato, v_impedimento.nm_status;
+    END IF;
+
+    -- RN001
+    SELECT c.cd_contrato, l.nm_loja, c.vigencia INTO v_impedimento
+    FROM public.tb_contrato c
+    JOIN public.tb_contrato_loja cl USING (cd_contrato)
+    JOIN public.tb_loja l ON l.cd_loja = cl.cd_loja
+    WHERE cl.cd_cliente = p_cd_cliente AND cl.cd_loja = ANY(p_lojas)
+    AND c.cd_contrato IS DISTINCT FROM p_cd_contrato AND c.cd_status <> 5
+    AND c.vigencia && v_vigencia
+    ORDER BY c.cd_contrato LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'Loja % possui sobreposição com o contrato nº % (%).',
+            v_impedimento.nm_loja, v_impedimento.cd_contrato, v_impedimento.vigencia;
+    END IF;
+    RETURN TRUE;
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.fn_contrato_verificar_vinculo()
+RETURNS trigger LANGUAGE plpgsql AS $function$
+DECLARE
+    v_cd_contrato bigint;
+BEGIN
+    IF TG_TABLE_NAME = 'tb_contrato' THEN
+        v_cd_contrato := NEW.cd_contrato;
+    ELSE
+        v_cd_contrato := OLD.cd_contrato;
+    END IF;
+    PERFORM 1 FROM public.tb_contrato
+    WHERE cd_contrato = v_cd_contrato FOR NO KEY UPDATE;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.tb_contrato_loja WHERE cd_contrato = v_cd_contrato) THEN
+        RAISE EXCEPTION 'O contrato nº % deve possuir pelo menos uma loja.', v_cd_contrato;
+    END IF;
+    RETURN NULL;
+END;
+$function$;
+
+DROP TRIGGER IF EXISTS trg_contrato_vinculo ON public.tb_contrato;
+CREATE CONSTRAINT TRIGGER trg_contrato_vinculo
+AFTER INSERT ON public.tb_contrato DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION public.fn_contrato_verificar_vinculo();
+
+DROP TRIGGER IF EXISTS trg_contrato_loja_vinculo ON public.tb_contrato_loja;
+CREATE CONSTRAINT TRIGGER trg_contrato_loja_vinculo
+AFTER DELETE OR UPDATE ON public.tb_contrato_loja DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION public.fn_contrato_verificar_vinculo();
+
+-- Conferencia antes do COMMIT
+SELECT current_database() AS banco, current_user AS usuario;
+SELECT count(*) AS linhas_view FROM public.vw_cliente_negocio;
+SELECT proname, pg_get_function_identity_arguments(oid) AS parametros
+FROM pg_proc WHERE pronamespace = 'public'::regnamespace
+AND proname IN ('fn_atualizar_status_contratos', 'fn_contrato_validar', 'fn_contrato_verificar_vinculo', 'fn_contrato_verificar_integridade')
+ORDER BY proname;
+SELECT tgrelid::regclass AS tabela, tgname, tgenabled, tgdeferrable, tginitdeferred, pg_get_triggerdef(oid) AS ddl
+FROM pg_trigger WHERE NOT tgisinternal
+AND tgrelid IN ('public.tb_contrato'::regclass, 'public.tb_contrato_loja'::regclass)
+ORDER BY tabela, tgname;
+
+-- Executar separadamente na mesma sessao apos conferencia:
+-- COMMIT;
+-- Em caso de erro: ROLLBACK;
+

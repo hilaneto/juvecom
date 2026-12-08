@@ -175,18 +175,55 @@ select * from tb_parcelas
 select * from tb_cliente
 where cd_cliente in (55,51,50,49)
 
-select cd_cliente, count(*) from tb_contrato
-group by cd_cliente
-having count(*) > 1
+
+SELECT c.cd_contrato, c.cd_cliente, c.cd_status, c.nm_plano, c.vigencia
+FROM public.tb_contrato c
+WHERE NOT EXISTS (
+    SELECT 1 FROM public.tb_contrato_loja l
+    WHERE l.cd_contrato = c.cd_contrato
+)
+ORDER BY c.cd_contrato;
 
 
-Indicador				Resultado	Avaliação
-Clientes aprovados		21			Revisar transição de status
-Clientes confirmados	0			Possível inconsistência cadastral
-Contratos vigentes		21			Coerente com o total da base
-Contratos inadimplentes	0			Revisar regra de inadimplência
-Parcelas vencidas		27			Conferir baixas financeiras
-Contratos vencidos		21			Forte indício de erro no indicador
+SELECT a.cd_cliente, la.cd_loja,
+       a.cd_contrato AS contrato_a, a.vigencia AS vigencia_a,
+       b.cd_contrato AS contrato_b, b.vigencia AS vigencia_b
+FROM public.tb_contrato a
+JOIN public.tb_contrato_loja la ON la.cd_contrato = a.cd_contrato
+JOIN public.tb_contrato_loja lb ON lb.cd_loja = la.cd_loja
+JOIN public.tb_contrato b ON b.cd_contrato = lb.cd_contrato
+WHERE a.cd_contrato < b.cd_contrato
+AND a.cd_cliente = b.cd_cliente
+AND a.cd_status <> 5 AND b.cd_status <> 5
+AND a.vigencia && b.vigencia;
+
+
+SELECT l.cd_cliente, l.cd_loja, COUNT(*) AS qtd,
+       array_agg(c.cd_contrato ORDER BY c.cd_contrato) AS contratos
+FROM public.tb_contrato_loja l
+JOIN public.tb_contrato c USING (cd_contrato)
+WHERE c.cd_status IN (1, 2, 3)
+GROUP BY l.cd_cliente, l.cd_loja
+HAVING COUNT(*) > 1;
+
+
+SELECT * FROM public.tb_contrato_status
+ORDER BY cd_status;
+
+
+SELECT c.cd_contrato, c.cd_cliente, p.nm_pessoa,
+       l.cd_loja, l.nm_loja, l.fl_ativo,
+       c.nm_plano, c.vigencia, c.vl_contrato
+FROM public.tb_contrato c
+JOIN public.tb_cliente cli USING (cd_cliente)
+JOIN public.tb_pessoa p ON p.cd_pessoa = cli.cd_pessoa
+LEFT JOIN public.tb_loja l ON l.cd_cliente = c.cd_cliente
+WHERE c.cd_contrato IN (46, 49, 52, 53, 64, 65, 75, 91)
+ORDER BY c.cd_contrato, l.cd_loja;
+
+
+
+SELECT pg_get_viewdef('public.vw_cliente_negocio'::regclass, true);
 
 -- Contagem -----------------------------------------------------------------
 select * from tb_cliente a inner join tb_contrato b
@@ -347,5 +384,43 @@ WHERE NOT EXISTS (
     WHERE b.cd_cliente = a.cd_cliente
 )
 ORDER BY a.cd_cliente, a.cd_contrato;
+
+
+
+SELECT COUNT(*) FROM public.vw_cliente_negocio;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
